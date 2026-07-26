@@ -3,6 +3,33 @@
 All notable changes to Claudeometer are documented here.
 This project adheres to [Semantic Versioning](https://semver.org).
 
+## [0.7.1] — 2026-07-26
+
+### Fixed
+- **Only one copy runs at a time.** Nothing stopped several instances, and each one
+  polls `/api/oauth/usage` on its own timer plus once immediately at launch — so N
+  copies meant N times the request rate against an endpoint that rate-limits,
+  ending in a "Claude is busy" banner for everyone. Duplicates were also easy to
+  miss, since the process is named `ClaudeUsageBar`, not `Claudeometer`, and
+  survived the obvious `pkill`. A launch-time check now exits immediately if an
+  earlier instance is live, before any status item or fetch exists. Simultaneous
+  launches resolve deterministically (earlier launch date wins, PID breaks ties),
+  so two copies can never both decide to quit.
+- **A rate-limited cold start no longer blanks the panel.** `snapshot` was only
+  ever set by a successful fetch, so a launch that ran straight into an HTTP 429
+  showed "Waiting for data" and no numbers at all for the full ten-minute backoff.
+  The last successful reading is now cached to disk and shown while the first fetch
+  is in flight, with the menu-bar tint muted and a banner dating it ("showing usage
+  from 37m ago") so it can't be mistaken for live. Readings older than the 5-hour
+  window are discarded rather than shown, since that window has almost certainly
+  rolled over. The cache holds no credentials — only what the usage endpoint
+  already returned.
+
+### Changed
+- `UsageSnapshot`, `UsageResponse`, `UsageWindow`, and `ExtraUsage` moved to
+  `ClaudeUsageBarCore` alongside the new cache, so the freshness rules are
+  unit-testable without launching a menu-bar app.
+
 ## [0.7.0] — 2026-07-26
 
 Needs the relay at **0.5.0 or later** (deployed). Older clients keep working

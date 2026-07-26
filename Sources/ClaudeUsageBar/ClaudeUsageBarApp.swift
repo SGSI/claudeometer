@@ -121,6 +121,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var firedThresholds: Set<Int> = []
     private var nextAutomaticRefreshAt = Date.distantPast
     private var rateLimitedUntil: Date?
+    /// True while `snapshot` came from `UsageSnapshotCache` and no fetch has
+    /// succeeded yet this launch — so the numbers on screen are last-known, not
+    /// live. Drives the muted menu-bar tint and the "showing usage from …" banner,
+    /// and suppresses anything that would act on stale data as if it were current.
+    private var snapshotIsStale = false
     private let multiAccount = MultiAccountController()
     private var teamController = TeamController()
     private lazy var borrowController = BorrowController(multiAccount: multiAccount)
@@ -131,6 +136,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+
+        // Exactly one copy may run. Nothing used to stop several, and each one
+        // polls `/api/oauth/usage` on its own timer plus once immediately at
+        // launch — so N copies mean N times the request rate against an endpoint
+        // that rate-limits, which is how the whole team's meter ends up sitting on
+        // "Claude is busy" for ten minutes. Duplicates are usually invisible too:
+        // the process is `ClaudeUsageBar`, not `Claudeometer`, so they survive the
+        // obvious `pkill`.
+        //
+        // Bail before the status item exists, so the surviving instance keeps the
+        // only menu-bar slot and no fetch is ever issued by this one.
+        if let other = Self.earlierRunningInstance() {
+            NSLog("[Claudeometer] another instance is already running (pid %d); exiting.", other.processIdentifier)
+            NSApp.terminate(nil)
+            return
+        }
+
         UNUserNotificationCenter.current().delegate = self
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, error in
             // macOS denies notifications to ad-hoc / unsigned apps with
@@ -169,6 +191,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         renderPopover(status: "Loading...")
 
         UsageHistoryStore.prune(now: Date())
+        // Paint the last known reading first, so the panel is never blank while the
+        // first fetch is in flight — and stays useful if that fetch is rate-limited.
+        seedFromCache()
         refresh()
         multiAccount.onChange = { [weak self] in
             Task { @MainActor in
@@ -204,6 +229,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
     }
 
+    /// Another live instance of this app that started before us, if any.
+    ///
+    /// The "before us" part is what keeps two simultaneous launches from both
+    /// deciding to quit: whichever started earlier is nobody's `earlierRunningInstance`,
+    /// so it survives. Launch dates can be missing, so PID order is the tie-break —
+    /// arbitrary, but consistent from both sides, which is all that matters.
+    ///
+    /// Returns nil when there is no bundle identifier (running the bare executable
+    /// rather than the .app, e.g. `swift run`), leaving development unaffected.
+    private static func earlierRunningInstance() -> NSRunningApplication? {
+        guard let bundleId = Bundle.main.bundleIdentifier else { return nil }
+        let me = NSRunningApplication.current
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first { other in
+            guard other.processIdentifier != me.processIdentifier, !other.isTerminated else { return false }
+            guard let mine = me.launchDate, let theirs = other.launchDate else {
+                return other.processIdentifier < me.processIdentifier
+            }
+            if theirs != mine { return theirs < mine }
+            return other.processIdentifier < me.processIdentifier
+        }
+    }
+
+    /// Shows the last known usage while the first fetch of this launch is in flight
+    /// — and keeps showing it if that fetch fails.
+    ///
+    /// Intentionally does NOT go through `apply(_:)`. That would evaluate
+    /// notification thresholds against old numbers (re-firing "90%" alerts the user
+    /// already saw) and publish them to the team board, telling teammates a
+    /// half-hour-old percentage is current. Here it only paints the UI: muted tint
+    /// in the menu bar to mark it as not-live, and the footer's own "Updated Xm ago"
+    /// to date it.
+    private func seedFromCache() {
+        guard snapshot == nil, let cached = UsageSnapshotCache.load() else { return }
+        snapshot = cached
+        snapshotIsStale = true
+        let fiveHour = cached.usage.fiveHour?.utilization
+        let weekly = cached.usage.sevenDay?.utilization
+        setTitle(titleText(fiveHour: fiveHour, weekly: weekly), color: .secondaryLabelColor)
+        renderPopover(status: statusMessage)
+    }
+
     private func refreshIfDue() {
         let now = Date()
         if let rateLimitedUntil, now < rateLimitedUntil {
@@ -227,6 +293,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 )
                 self.statusMessage = nil
                 self.rateLimitedUntil = nil
+                self.snapshotIsStale = false
+                UsageSnapshotCache.save(snapshot)
                 self.nextAutomaticRefreshAt = Date().addingTimeInterval(self.pollInterval(for: snapshot))
                 self.apply(snapshot)
                 Task {
@@ -248,7 +316,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             let wait = max(TimeInterval(retryAfter ?? 0), 10 * 60)
             rateLimitedUntil = Date().addingTimeInterval(wait)
             nextAutomaticRefreshAt = rateLimitedUntil ?? Date().addingTimeInterval(wait)
-            statusMessage = snapshot == nil ? "Claude is busy. Retrying \(resetText(nextAutomaticRefreshAt))." : nil
+            // Three cases, and the middle one is the point of the cache: with a
+            // last-known reading on screen the banner has to date it, or the numbers
+            // read as current. With genuinely fresh data already shown, a throttled
+            // background poll is not worth a banner at all.
+            if snapshot == nil {
+                statusMessage = "Claude is busy. Retrying \(resetText(nextAutomaticRefreshAt))."
+            } else if snapshotIsStale, let fetchedAt = snapshot?.fetchedAt {
+                statusMessage = "Claude is busy — showing usage from \(relative(fetchedAt)). Retrying \(resetText(nextAutomaticRefreshAt))."
+            } else {
+                statusMessage = nil
+            }
             renderPopover(status: statusMessage)
             return
         }
@@ -3139,13 +3217,6 @@ struct OAuthCredentials: Decodable {
     let rateLimitTier: String?
 }
 
-struct UsageSnapshot {
-    let accountEmail: String?
-    let orgUUID: String
-    let fetchedAt: Date
-    let usage: UsageResponse
-}
-
 struct UsageHistoryPoint: Codable {
     let ts: Date
     let fiveHour: Double
@@ -3387,50 +3458,6 @@ struct ProfileAccount: Decodable {
 
 struct ProfileOrganization: Decodable {
     let uuid: String
-}
-
-struct UsageResponse: Decodable {
-    let fiveHour: UsageWindow?
-    let sevenDay: UsageWindow?
-    let sevenDaySonnet: UsageWindow?
-    let sevenDayOpus: UsageWindow?
-    let sevenDayOAuthApps: UsageWindow?
-    let extraUsage: ExtraUsage?
-
-    enum CodingKeys: String, CodingKey {
-        case fiveHour = "five_hour"
-        case sevenDay = "seven_day"
-        case sevenDaySonnet = "seven_day_sonnet"
-        case sevenDayOpus = "seven_day_opus"
-        case sevenDayOAuthApps = "seven_day_oauth_apps"
-        case extraUsage = "extra_usage"
-    }
-}
-
-struct UsageWindow: Decodable {
-    let utilization: Double
-    let resetsAt: Date?
-
-    enum CodingKeys: String, CodingKey {
-        case utilization
-        case resetsAt = "resets_at"
-    }
-}
-
-struct ExtraUsage: Decodable {
-    let isEnabled: Bool
-    let monthlyLimit: Int?
-    let usedCredits: Double?
-    let utilization: Double?
-    let currency: String?
-
-    enum CodingKeys: String, CodingKey {
-        case isEnabled = "is_enabled"
-        case monthlyLimit = "monthly_limit"
-        case usedCredits = "used_credits"
-        case utilization
-        case currency
-    }
 }
 
 enum UsageError: LocalizedError {
