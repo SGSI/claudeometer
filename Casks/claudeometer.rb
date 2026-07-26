@@ -1,6 +1,6 @@
 cask "claudeometer" do
-  version "0.7.0"
-  sha256 "14d7b36eda127f563742a4a21537bf6768fdef5b77a26e607307e7db3a816bcd"
+  version "0.7.1"
+  sha256 "686c7bd0d3218eb1aef2dd8e29d13a2c83f3f57899f3124174f836846531e17a"
 
   url "https://github.com/SGSI/claudeometer/releases/download/v#{version}/Claudeometer.dmg",
       verified: "github.com/SGSI/claudeometer/"
