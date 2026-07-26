@@ -131,10 +131,13 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 // --- usage (authed) ---
 
 type usageRequest struct {
-	FiveHourPct     float64 `json:"fiveHourPct"`
-	SevenDayPct     float64 `json:"sevenDayPct"`
-	ResetAt         *int64  `json:"resetAt"`
-	AvailableToLend bool    `json:"availableToLend"`
+	FiveHourPct float64 `json:"fiveHourPct"`
+	SevenDayPct float64 `json:"sevenDayPct"`
+	ResetAt     *int64  `json:"resetAt"`
+	// Absent from clients older than the weekly-reset field; stored as NULL and
+	// simply not rendered on their board rows until they next post.
+	SevenDayResetAt *int64 `json:"sevenDayResetAt"`
+	AvailableToLend bool   `json:"availableToLend"`
 }
 
 func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request, u *store.User) {
@@ -148,6 +151,7 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request, u *store.Us
 		FiveHourPct:     req.FiveHourPct,
 		SevenDayPct:     req.SevenDayPct,
 		ResetAt:         req.ResetAt,
+		SevenDayResetAt: req.SevenDayResetAt,
 		AvailableToLend: req.AvailableToLend,
 	}
 	if err := s.store.UpsertUsage(u.UserID, usage, s.now().Unix()); err != nil {
@@ -284,8 +288,14 @@ func (s *Server) handleBorrowRequest(w http.ResponseWriter, r *http.Request, u *
 		return
 	}
 
-	// Single-active-borrow lock: one real credential per lender, one active
-	// borrow per borrower, spanning all teams.
+	// Single-active-borrow lock: one active borrow per borrower, spanning all
+	// teams — a device can only run on one credential at a time.
+	//
+	// There is deliberately no matching lock on the lender: one account may back
+	// several borrowers at once. Each approval seals the lender's blob separately
+	// to that requester's X25519 key, so concurrent borrowers need no shared
+	// state — they just spend the same underlying quota, which is the lender's to
+	// give.
 	now := s.now().Unix()
 	if busy, err := s.store.IsBorrowing(u.UserID, now); err != nil {
 		writeErr(w, http.StatusInternalServerError, "borrow-lock check failed")
@@ -294,11 +304,13 @@ func (s *Server) handleBorrowRequest(w http.ResponseWriter, r *http.Request, u *
 		writeErr(w, http.StatusConflict, "you already have an active borrow")
 		return
 	}
-	if busy, err := s.store.IsLending(req.LenderID, now); err != nil {
-		writeErr(w, http.StatusInternalServerError, "lend-lock check failed")
+	// No swaps: if the lender is already running on our credential, lending us
+	// theirs in return gains neither side anything.
+	if swap, err := s.store.IsBorrowingFrom(req.LenderID, u.UserID, now); err != nil {
+		writeErr(w, http.StatusInternalServerError, "swap check failed")
 		return
-	} else if busy {
-		writeErr(w, http.StatusConflict, "lender is currently lending")
+	} else if swap {
+		writeErr(w, http.StatusConflict, "cannot swap accounts: this teammate is already borrowing from you")
 		return
 	}
 
@@ -391,12 +403,14 @@ func (s *Server) handleBorrowDecision(w http.ResponseWriter, r *http.Request, u 
 			writeErr(w, http.StatusBadRequest, "ciphertext required to approve")
 			return
 		}
-		// The lender's one credential can't be lent twice at once.
-		if busy, err := s.store.IsLending(br.LenderID, now); err != nil {
-			writeErr(w, http.StatusInternalServerError, "lend-lock check failed")
+		// A lender may back several borrowers at once, so there is no lend lock
+		// here — only the no-swap rule, re-checked at decision time because the
+		// requester may have started borrowing from us since they asked.
+		if swap, err := s.store.IsBorrowingFrom(br.LenderID, br.RequesterID, now); err != nil {
+			writeErr(w, http.StatusInternalServerError, "swap check failed")
 			return
-		} else if busy {
-			writeErr(w, http.StatusConflict, "already lending to someone else")
+		} else if swap {
+			writeErr(w, http.StatusConflict, "cannot swap accounts: you are already borrowing from this teammate")
 			return
 		}
 		if err := s.store.ApproveBorrow(br.ID, br.RequesterID, req.Ciphertext, now, now+600); err != nil {

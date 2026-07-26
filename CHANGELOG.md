@@ -3,6 +3,60 @@
 All notable changes to Claudeometer are documented here.
 This project adheres to [Semantic Versioning](https://semver.org).
 
+## [0.7.0] — 2026-07-26
+
+Needs the relay at **0.5.0 or later** (deployed). Older clients keep working
+against it; they just don't publish a weekly reset until they update.
+
+### Added
+- **One account can back several borrowers at once.** The relay allowed a lender
+  exactly one active borrower, rejecting the second with HTTP 409 "lender is
+  currently lending". A lender may now approve as many concurrent borrows as they
+  choose — each approval seals their credential separately to that requester's
+  key, so concurrent borrowers share no state and simply spend the same quota.
+  Requires the relay at 0.4.0 or later.
+- **Teammates' weekly usage and weekly reset are visible.** Team rows only ever
+  showed the 5-hour window, so the window that usually decides whether someone can
+  lend was invisible. Each row now carries a second caption line with the weekly
+  percentage and when it rolls over, and both lines name their window (`5h resets
+  in 1h 52m · 3m ago` / `7d 38% · resets Thu 03:29`) — previously a bare "resets
+  in 1h 52m" gave no clue which window it meant.
+
+  The weekly percentage already crossed the relay, but the weekly *reset* did not:
+  `POST /usage` carried a single `resetAt` (the 5-hour one). Added
+  `sevenDayResetAt` to the usage post, the `usage_posts` table, and `GET /board`.
+  Requires the relay at 0.5.0 or later; rows from older clients show the weekly
+  percentage without a reset rather than implying the week never rolls over.
+
+### Changed
+- **Anyone may ask anyone.** Eligibility compared your usable capacity against
+  the lender's and hid the button unless theirs beat yours by 10 points — so a
+  teammate at 90% was unaskable when you sat at 30%, even though it is *their*
+  remaining quota a borrow spends, not yours. Your own usage is no longer an
+  input: a lender is askable whenever they still have headroom on both windows.
+  The weekly-limit gate is unchanged, since capacity still weighs both windows.
+
+### Fixed
+- **The panel no longer jumps to the other side of the screen.** The menu-bar
+  shimmer redraws at 12fps and each frame reassigned `NSStatusItem.length`,
+  relaying out the whole menu bar — which moved the button the popover was
+  anchored to, leaving AppKit to re-anchor against a stale rect. The width is now
+  written only when it actually changes, and never while the panel is open.
+- **The panel scrolls instead of clipping.** Content was capped at 760pt with no
+  way to reach the overflow, so a large team pushed the footer's refresh and ⋯
+  controls off the bottom. Page content now scrolls with the footer pinned,
+  bounded by what the screen can show, and the scroll position survives the
+  background refresh.
+- **Inactive teammates are no longer askable.** "Request 2h" appeared on rows
+  whose usage was two days stale. A borrow needs the lender's app running to
+  approve it and seal the credential, so only teammates currently online are
+  offered.
+- **Accounts can no longer be swapped.** Two teammates could end up borrowing
+  from each other simultaneously, each spending the other's quota for no net
+  gain and neither able to end their own borrow. Refused now on both sides: the
+  request button is withheld, the lender sees why instead of an Approve button,
+  and the relay rejects it at request and approve time.
+
 ## [0.6.0] — 2026-07-10
 
 ### Added

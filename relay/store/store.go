@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS usage_posts (
   user_id TEXT PRIMARY KEY REFERENCES users(user_id),
   five_hour_pct REAL NOT NULL, seven_day_pct REAL NOT NULL,
-  reset_at INTEGER, available_to_lend INTEGER NOT NULL, posted_at INTEGER NOT NULL
+  reset_at INTEGER, available_to_lend INTEGER NOT NULL, posted_at INTEGER NOT NULL,
+  seven_day_reset_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS borrow_requests (
   id TEXT PRIMARY KEY,
@@ -86,9 +87,13 @@ type User struct {
 // Usage mirrors the usage_posts table (minus user_id and posted_at, which
 // are supplied separately by UpsertUsage).
 type Usage struct {
-	FiveHourPct     float64
-	SevenDayPct     float64
+	FiveHourPct float64
+	SevenDayPct float64
+	// ResetAt is the 5-hour window's rollover; SevenDayResetAt is the weekly
+	// one. Both nil-able: a plan may not expose a window, and clients older than
+	// the weekly-reset field never send the latter.
 	ResetAt         *int64
+	SevenDayResetAt *int64
 	AvailableToLend bool
 }
 
@@ -99,7 +104,8 @@ type BoardRow struct {
 	DisplayName     string   `json:"displayName"`
 	FiveHourPct     *float64 `json:"fiveHourPct"`
 	SevenDayPct     *float64 `json:"sevenDayPct"`
-	ResetAt         *int64   `json:"resetAt"`
+	ResetAt         *int64   `json:"resetAt"`         // 5-hour window rollover
+	SevenDayResetAt *int64   `json:"sevenDayResetAt"` // weekly window rollover
 	AvailableToLend *bool    `json:"availableToLend"`
 	LastSeen        int64    `json:"lastSeen"`
 	PostedAt        *int64   `json:"postedAt"`
@@ -175,7 +181,31 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("store: migrate user names: %w", err)
 	}
 
+	if err := migrateWeeklyReset(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: migrate weekly reset: %w", err)
+	}
+
 	return &Store{db: db}, nil
+}
+
+// migrateWeeklyReset adds usage_posts.seven_day_reset_at to databases created
+// before the weekly window carried its own rollover time. The `CREATE TABLE IF
+// NOT EXISTS` in `schema` is a no-op on an existing table, so the column has to
+// be added explicitly. Left NULL for every existing row: the value is only known
+// to the client that posted it, so it fills in on their next post rather than
+// being backfilled. Idempotent; safe to run on every Open.
+func migrateWeeklyReset(db *sql.DB) error {
+	hasCol, err := columnExists(db, "usage_posts", "seven_day_reset_at")
+	if err != nil {
+		return err
+	}
+	if !hasCol {
+		if _, err := db.Exec(`ALTER TABLE usage_posts ADD COLUMN seven_day_reset_at INTEGER`); err != nil {
+			return fmt.Errorf("add seven_day_reset_at column: %w", err)
+		}
+	}
+	return nil
 }
 
 // normalizeName is the canonical form used to enforce name uniqueness:
@@ -369,15 +399,17 @@ func (s *Store) UpsertUsage(userID string, usage Usage, postedAt int64) error {
 	defer tx.Rollback() //nolint:errcheck // rollback is a no-op after commit
 
 	_, err = tx.Exec(
-		`INSERT INTO usage_posts (user_id, five_hour_pct, seven_day_pct, reset_at, available_to_lend, posted_at)
-		 VALUES (?, ?, ?, ?, ?, ?)
+		`INSERT INTO usage_posts (user_id, five_hour_pct, seven_day_pct, reset_at, seven_day_reset_at, available_to_lend, posted_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(user_id) DO UPDATE SET
 		   five_hour_pct = excluded.five_hour_pct,
 		   seven_day_pct = excluded.seven_day_pct,
 		   reset_at = excluded.reset_at,
+		   seven_day_reset_at = excluded.seven_day_reset_at,
 		   available_to_lend = excluded.available_to_lend,
 		   posted_at = excluded.posted_at`,
-		userID, usage.FiveHourPct, usage.SevenDayPct, usage.ResetAt, usage.AvailableToLend, postedAt,
+		userID, usage.FiveHourPct, usage.SevenDayPct, usage.ResetAt, usage.SevenDayResetAt,
+		usage.AvailableToLend, postedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("store: upsert usage: %w", err)
@@ -399,7 +431,7 @@ func (s *Store) UpsertUsage(userID string, usage Usage, postedAt int64) error {
 func (s *Store) ListBoard() ([]BoardRow, error) {
 	rows, err := s.db.Query(
 		`SELECT u.user_id, u.display_name, u.last_seen,
-		        up.five_hour_pct, up.seven_day_pct, up.reset_at, up.available_to_lend, up.posted_at
+		        up.five_hour_pct, up.seven_day_pct, up.reset_at, up.seven_day_reset_at, up.available_to_lend, up.posted_at
 		 FROM users u
 		 LEFT JOIN usage_posts up ON u.user_id = up.user_id
 		 ORDER BY u.created_at ASC`,
@@ -415,7 +447,7 @@ func (s *Store) ListBoard() ([]BoardRow, error) {
 func (s *Store) ListBoardForTeam(team string) ([]BoardRow, error) {
 	rows, err := s.db.Query(
 		`SELECT u.user_id, u.display_name, u.last_seen,
-		        up.five_hour_pct, up.seven_day_pct, up.reset_at, up.available_to_lend, up.posted_at
+		        up.five_hour_pct, up.seven_day_pct, up.reset_at, up.seven_day_reset_at, up.available_to_lend, up.posted_at
 		 FROM users u
 		 JOIN memberships mem ON mem.user_id = u.user_id
 		 LEFT JOIN usage_posts up ON u.user_id = up.user_id
@@ -440,11 +472,12 @@ func scanBoardRows(rows *sql.Rows) ([]BoardRow, error) {
 			fiveHourPct     sql.NullFloat64
 			sevenDayPct     sql.NullFloat64
 			resetAt         sql.NullInt64
+			sevenDayResetAt sql.NullInt64
 			availableToLend sql.NullBool
 			postedAt        sql.NullInt64
 		)
 		if err := rows.Scan(&row.UserID, &row.DisplayName, &row.LastSeen,
-			&fiveHourPct, &sevenDayPct, &resetAt, &availableToLend, &postedAt); err != nil {
+			&fiveHourPct, &sevenDayPct, &resetAt, &sevenDayResetAt, &availableToLend, &postedAt); err != nil {
 			return nil, fmt.Errorf("store: scan board row: %w", err)
 		}
 		if fiveHourPct.Valid {
@@ -455,6 +488,9 @@ func scanBoardRows(rows *sql.Rows) ([]BoardRow, error) {
 		}
 		if resetAt.Valid {
 			row.ResetAt = &resetAt.Int64
+		}
+		if sevenDayResetAt.Valid {
+			row.SevenDayResetAt = &sevenDayResetAt.Int64
 		}
 		if availableToLend.Valid {
 			row.AvailableToLend = &availableToLend.Bool

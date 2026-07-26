@@ -122,7 +122,8 @@ struct RelayClientTests {
         let client = RelayClient(session: makeSession(), config: RelayConfig(baseURL: baseURL), identity: identity)
 
         try await client.postUsage(
-            fiveHourPct: 62.0, sevenDayPct: 20.0, resetAt: 1_893_456_000, availableToLend: true)
+            fiveHourPct: 62.0, sevenDayPct: 20.0, resetAt: 1_893_456_000,
+            sevenDayResetAt: 1_893_800_000, availableToLend: true)
 
         let request = try #require(captured.request)
         let body = try #require(captured.body)
@@ -137,9 +138,45 @@ struct RelayClientTests {
         #expect(json["fiveHourPct"] as? Double == 62.0)
         #expect(json["sevenDayPct"] as? Double == 20.0)
         #expect(json["resetAt"] as? Int == 1_893_456_000)
+        #expect(json["sevenDayResetAt"] as? Int == 1_893_800_000)
         #expect(json["availableToLend"] as? Bool == true)
 
         try assertSignatureVerifies(request: request, body: body, method: "POST", path: "/usage", identity: identity)
+    }
+
+    /// The weekly rollover is what tells you whether a teammate's spent week is
+    /// about to come back, so it has to survive the round trip — and stay nil
+    /// (unknown, not "never resets") on rows written before the field existed.
+    /// `fetchBoardDecodesCannedArray` covers the absent-key case; this covers both
+    /// explicitly alongside each other.
+    @Test func fetchBoardDecodesWeeklyResetAndToleratesItsAbsence() async throws {
+        let identity = try makeIdentity()
+        _ = try identity.create(displayName: "Sanket")
+        try identity.setUserId("user-abc")
+        let canned = """
+        [
+          {"userId":"user-abc","displayName":"Sanket","fiveHourPct":62.0,"sevenDayPct":20.0,
+           "resetAt":1893456000,"sevenDayResetAt":1893800000,"availableToLend":true,
+           "lastSeen":1893450000,"postedAt":1893450000},
+          {"userId":"user-old","displayName":"Legacy","fiveHourPct":10.0,"sevenDayPct":5.0,
+           "resetAt":1893456000,"availableToLend":true,"lastSeen":1893450000,"postedAt":1893450000},
+          {"userId":"user-null","displayName":"NoWeek","fiveHourPct":10.0,"sevenDayPct":5.0,
+           "resetAt":1893456000,"sevenDayResetAt":null,"availableToLend":true,
+           "lastSeen":1893450000,"postedAt":1893450000}
+        ]
+        """
+        MockURLProtocol.setHandler(for: baseURL) { request, _ in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(canned.utf8))
+        }
+        let client = RelayClient(session: makeSession(), config: RelayConfig(baseURL: baseURL), identity: identity)
+
+        let rows = try await client.fetchBoard()
+
+        #expect(rows.count == 3)
+        #expect(rows[0].sevenDayResetAt == 1_893_800_000)
+        #expect(rows[1].sevenDayResetAt == nil) // key absent entirely (older relay)
+        #expect(rows[2].sevenDayResetAt == nil) // key present but null
     }
 
     @Test func fetchBoardDecodesCannedArray() async throws {

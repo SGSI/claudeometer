@@ -82,13 +82,20 @@ final class TeamController {
     /// Best-effort usage post, run after every background usage refresh. Not
     /// user-initiated, so failures are logged and swallowed rather than surfaced —
     /// a missed post shouldn't interrupt the app.
-    func postUsage(fiveHourPct: Double, sevenDayPct: Double, resetAt: Int?, availableToLend: Bool) async {
+    func postUsage(
+        fiveHourPct: Double,
+        sevenDayPct: Double,
+        resetAt: Int?,
+        sevenDayResetAt: Int? = nil,
+        availableToLend: Bool
+    ) async {
         guard isEnrolled else { return }
         do {
             try await relay.postUsage(
                 fiveHourPct: fiveHourPct,
                 sevenDayPct: sevenDayPct,
                 resetAt: resetAt,
+                sevenDayResetAt: sevenDayResetAt,
                 availableToLend: availableToLend
             )
         } catch {

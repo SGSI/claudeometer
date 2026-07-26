@@ -54,7 +54,11 @@ public struct BoardRow: Codable, Equatable, Sendable {
     public let displayName: String
     public let fiveHourPct: Double?
     public let sevenDayPct: Double?
+    /// The 5-hour window's rollover.
     public let resetAt: Int?
+    /// The weekly window's rollover. Nil on rows posted by clients older than
+    /// this field, so callers must treat it as "unknown", not "no reset".
+    public let sevenDayResetAt: Int?
     public let availableToLend: Bool?
     public let lastSeen: Int
     public let postedAt: Int?
@@ -69,6 +73,7 @@ public struct BoardRow: Codable, Equatable, Sendable {
         fiveHourPct: Double?,
         sevenDayPct: Double?,
         resetAt: Int?,
+        sevenDayResetAt: Int? = nil,
         availableToLend: Bool?,
         lastSeen: Int,
         postedAt: Int?,
@@ -81,6 +86,7 @@ public struct BoardRow: Codable, Equatable, Sendable {
         self.fiveHourPct = fiveHourPct
         self.sevenDayPct = sevenDayPct
         self.resetAt = resetAt
+        self.sevenDayResetAt = sevenDayResetAt
         self.availableToLend = availableToLend
         self.lastSeen = lastSeen
         self.postedAt = postedAt
@@ -260,6 +266,7 @@ public struct RelayClient: Sendable {
         fiveHourPct: Double,
         sevenDayPct: Double,
         resetAt: Int?,
+        sevenDayResetAt: Int? = nil,
         availableToLend: Bool
     ) async throws {
         guard let userId = identity.loadOrNil()?.userId else { throw RelayError.notEnrolled }
@@ -267,6 +274,7 @@ public struct RelayClient: Sendable {
             fiveHourPct: fiveHourPct,
             sevenDayPct: sevenDayPct,
             resetAt: resetAt,
+            sevenDayResetAt: sevenDayResetAt,
             availableToLend: availableToLend
         )
         let bodyData = try JSONEncoder().encode(body)
@@ -484,6 +492,7 @@ private struct UsageRequestBody: Encodable {
     let fiveHourPct: Double
     let sevenDayPct: Double
     let resetAt: Int?
+    let sevenDayResetAt: Int?
     let availableToLend: Bool
 }
 

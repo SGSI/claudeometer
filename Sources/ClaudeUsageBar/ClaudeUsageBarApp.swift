@@ -54,6 +54,17 @@ enum PopoverScreen: Equatable {
     case board(team: String?)
 }
 
+/// Top-left origin container, used as the panel's scroll document.
+///
+/// `NSClipView` scrolls by moving its bounds origin, and in AppKit's default
+/// bottom-left coordinate space origin `(0, 0)` is the *bottom* of the document —
+/// so an unflipped document opens scrolled to its end, and "offset from the top"
+/// means nothing. Flipping puts y=0 at the top, which is what both the initial
+/// position and `UsagePanelView.scrollOffset` assume.
+final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private var statusItem: NSStatusItem!
@@ -83,6 +94,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }()
     /// Last applied popover height, so we only resize when it actually changes.
     private var lastPopoverHeight: CGFloat = 0
+    /// Drives the popover's height; the panel's scroll view has no intrinsic
+    /// height, so it has to be stated rather than inferred.
+    private var popoverHeightConstraint: NSLayoutConstraint?
+    /// Screen the last render drew, so a scroll position is only carried across
+    /// re-renders of the *same* page.
+    private var lastRenderedScreen: PopoverScreen?
+    /// Last width written to `statusItem.length`, and a width parked while the
+    /// popover is open — see `applyStatusItemLength` for why both are needed.
+    private var lastStatusItemLength: CGFloat = -1
+    private var pendingStatusItemLength: CGFloat?
     private let fetcher = ClaudeUsageFetcher()
     private var snapshot: UsageSnapshot?
     private var hotSessions: [LocalSessionSummary] = []
@@ -270,10 +291,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let fiveHourPct = snapshot.usage.fiveHour?.utilization ?? 0
         let sevenDayPct = snapshot.usage.sevenDay?.utilization ?? 0
         let resetAt = snapshot.usage.fiveHour?.resetsAt.map { Int($0.timeIntervalSince1970) }
+        // `weeklyResetsAt` falls through the per-model weekly windows, so a plan
+        // that only exposes those still publishes a weekly rollover.
+        let sevenDayResetAt = weeklyResetsAt(snapshot.usage).map { Int($0.timeIntervalSince1970) }
         await teamController.postUsage(
             fiveHourPct: fiveHourPct,
             sevenDayPct: sevenDayPct,
             resetAt: resetAt,
+            sevenDayResetAt: sevenDayResetAt,
             availableToLend: BorrowPolicy.availableToLend(fiveHourPct: fiveHourPct, sevenDayPct: sevenDayPct)
         )
         await teamController.refreshBoard()
@@ -347,6 +372,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private func closePopover() {
         if popover.isShown {
             popover.performClose(nil)
+        }
+        // Any width change deferred while the panel was open (see
+        // `applyStatusItemLength`) is safe to apply now that nothing is anchored.
+        if let pendingStatusItemLength {
+            self.pendingStatusItemLength = nil
+            applyStatusItemLength(pendingStatusItemLength)
         }
         if let eventMonitor {
             NSEvent.removeMonitor(eventMonitor)
@@ -468,6 +499,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         )
         panel.translatesAutoresizingMaskIntoConstraints = false
 
+        // Carry the scroll position over, but only within the same screen — pushing
+        // to a new page should land at its top, not at wherever the last one sat.
+        let carriedOffset = currentScreen == lastRenderedScreen
+            ? (popoverEffect.subviews.first as? UsagePanelView)?.scrollOffset ?? 0
+            : 0
+        lastRenderedScreen = currentScreen
+
         // Swap only the inner panel inside the persistent effect view. The panel's
         // own edge constraints go away with it (they're anchored to the child), so
         // they don't accumulate; the effect's width constraint is added once.
@@ -482,19 +520,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
         if popover.contentViewController == nil {
             popoverEffect.widthAnchor.constraint(equalToConstant: 340).isActive = true
+            // The panel now wraps its content in a scroll view, which has no
+            // intrinsic height — so the effect view's height has to be stated
+            // explicitly rather than derived from `fittingSize`.
+            let height = popoverEffect.heightAnchor.constraint(equalToConstant: 480)
+            height.isActive = true
+            popoverHeightConstraint = height
             let controller = NSViewController()
             controller.view = popoverEffect
             popover.contentViewController = controller
         }
-        popoverEffect.layoutSubtreeIfNeeded()
 
-        // Only resize the popover when the height genuinely changes — an unchanged
-        // contentSize assignment still nudges the window and adds to the flicker.
-        let fittingHeight = min(max(popoverEffect.fittingSize.height, 1), 760)
-        if abs(fittingHeight - lastPopoverHeight) > 0.5 {
-            popover.contentSize = NSSize(width: 340, height: fittingHeight)
-            lastPopoverHeight = fittingHeight
+        // The panel is sized when it opens and then left alone until it closes.
+        //
+        // NSPopover re-evaluates its placement on every `contentSize` change, and
+        // it only honours `preferredEdge` while the content still fits there: near
+        // the right edge of the screen a taller panel stops fitting below the status
+        // item, so AppKit flips it to another edge and the panel appears on the
+        // other side. Navigating (main → Teams → a board) changes height a lot,
+        // which is exactly when that was visible.
+        //
+        // Freezing the size while shown removes the trigger entirely. Pages that
+        // want more room than the open panel has simply scroll, which is why this
+        // only became an option once the content was scrollable. Resizing while
+        // closed is harmless — nothing is anchored — so each fresh open still gets
+        // a height that fits its page.
+        if !popover.isShown {
+            let targetHeight = min(max(panel.naturalHeight, 1), maxPopoverHeight())
+            popoverHeightConstraint?.constant = targetHeight
+            if abs(targetHeight - lastPopoverHeight) > 0.5 {
+                popover.contentSize = NSSize(width: 340, height: targetHeight)
+                lastPopoverHeight = targetHeight
+            }
         }
+        popoverEffect.layoutSubtreeIfNeeded()
+        panel.scrollOffset = carriedOffset
+    }
+
+    /// Ceiling for the popover: what the status item's screen can show below the
+    /// menu bar, less a small margin, and never more than 760pt — beyond that the
+    /// panel reads as a full-height slab rather than a menu-bar popover. The floor
+    /// keeps it usable on a very short display.
+    private func maxPopoverHeight() -> CGFloat {
+        guard let visible = (statusItem?.button?.window?.screen ?? NSScreen.main)?.visibleFrame else { return 760 }
+        return max(320, min(visible.height - 24, 760))
     }
 
     private func startBlinking(title: String) {
@@ -575,7 +644,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         // underneath, it just doesn't drive the menu-bar title until we switch back.
         if let badge = multiAccount.badge {
             let image = makeStatusImage(text: badge.text, color: .systemOrange, phase: markPhase)
-            statusItem.length = image.size.width + 8
+            applyStatusItemLength(image.size.width + 8)
             statusItem.button?.title = ""
             statusItem.button?.attributedTitle = NSAttributedString(string: "")
             statusItem.button?.image = image
@@ -585,12 +654,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
 
         let image = makeStatusImage(text: currentTitle, color: currentColor, phase: markPhase)
-        statusItem.length = image.size.width + 8
+        applyStatusItemLength(image.size.width + 8)
         statusItem.button?.title = ""
         statusItem.button?.attributedTitle = NSAttributedString(string: "")
         statusItem.button?.image = image
         statusItem.button?.imagePosition = .imageOnly
         statusItem.button?.toolTip = "Claudeometer \(currentTitle)"
+    }
+
+    /// Writes `statusItem.length` only when it genuinely changes, and never while
+    /// the popover is open.
+    ///
+    /// Assigning `length` relays out the entire menu bar, which moves the very
+    /// button the popover is anchored to. AppKit then re-anchors the popover to
+    /// the rect it captured at show time — so the panel hops to the wrong side of
+    /// the screen, or off toward the menu-bar origin entirely. `iconTimer` drives
+    /// the shimmer at 12fps, so the old unconditional write did this ~12 times a
+    /// second for as long as the panel was open.
+    ///
+    /// The shimmer only repaints the mark, so the width is almost always
+    /// unchanged; the guard alone kills the churn. The popover check covers the
+    /// rest — a real width change (title going "9%" → "100%", or a borrow badge
+    /// appearing) is parked and applied on close, where nothing is anchored to the
+    /// button.
+    private func applyStatusItemLength(_ width: CGFloat) {
+        if popover.isShown {
+            pendingStatusItemLength = width
+            return
+        }
+        pendingStatusItemLength = nil
+        guard abs(width - lastStatusItemLength) > 0.5 else { return }
+        lastStatusItemLength = width
+        statusItem.length = width
     }
 
     private func color(for utilization: Double) -> NSColor {
@@ -1110,6 +1205,26 @@ final class UsagePanelView: NSView {
     private let onApproveJoin: (String) -> Void
     private let onRejectJoin: (String) -> Void
 
+    /// Scrolls the page content. Transparent (the cream card is painted by the
+    /// panel itself) with an overlay scroller, so it costs no width and is
+    /// invisible until the content actually overflows.
+    private let scrollView: NSScrollView = {
+        let scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.drawsBackground = false
+        scroll.backgroundColor = .clear
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.scrollerStyle = .overlay
+        scroll.autohidesScrollers = true
+        scroll.horizontalScrollElasticity = .none
+        return scroll
+    }()
+    /// The scroll view's document and the pinned footer, kept for `naturalHeight`
+    /// and `scrollOffset`.
+    private var document: NSView?
+    private var footerView: NSView?
+
     init(
         snapshot: UsageSnapshot?,
         hotSessions: [LocalSessionSummary],
@@ -1198,19 +1313,50 @@ final class UsagePanelView: NSView {
         wantsLayer = true
         layer?.backgroundColor = Theme.card.cgColor
 
+        // Page content scrolls; the footer is pinned below it. A team board grows
+        // by ~52pt per member, so on a big team the panel would otherwise want more
+        // height than the popover can be given and simply clip — taking the footer's
+        // refresh/⋯ controls with it. Scrolling keeps them reachable at any size.
         let root = NSStackView()
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 16
         root.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(root)
+
+        // Intermediate view as the document: pinning `root` inside it with insets
+        // gives the content its 20pt gutters while leaving the document free to
+        // match the clip view's width (so nothing lays out at zero width). Flipped
+        // so the panel opens at the top — see `FlippedView`.
+        let document = FlippedView()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(root)
+
+        scrollView.documentView = document
+        addSubview(scrollView)
+
+        let footerView = footer(snapshot: snapshot)
+        footerView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(footerView)
 
         NSLayoutConstraint.activate([
-            root.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
-            root.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
-            root.topAnchor.constraint(equalTo: topAnchor, constant: 18),
-            root.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -18)
+            root.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 20),
+            root.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -20),
+            root.topAnchor.constraint(equalTo: document.topAnchor, constant: 18),
+            root.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -14),
+
+            document.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
+
+            scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: footerView.topAnchor),
+
+            footerView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
+            footerView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+            footerView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14)
         ])
+        self.document = document
+        self.footerView = footerView
 
         switch screen {
         case .main:
@@ -1229,8 +1375,31 @@ final class UsagePanelView: NSView {
                 myTeams: myTeams, pendingJoinRequests: pendingJoinRequests
             )
         }
+    }
 
-        addFullWidth(footer(snapshot: snapshot), to: root)
+    /// Height the panel wants when nothing is clipped: its scrollable content plus
+    /// the pinned footer. `AppDelegate` clamps this to what the screen allows and
+    /// sizes the popover to the result, so the scroll view only ever engages once
+    /// the content genuinely exceeds the available height.
+    var naturalHeight: CGFloat {
+        guard let document, let footerView else { return 480 }
+        layoutSubtreeIfNeeded()
+        return document.fittingSize.height + footerView.fittingSize.height + 14
+    }
+
+    /// Vertical scroll position, as a distance from the top of the content.
+    /// `AppDelegate` carries it across re-renders so a background refresh doesn't
+    /// yank a half-scrolled team board back to the top.
+    var scrollOffset: CGFloat {
+        get { scrollView.contentView.bounds.origin.y }
+        set {
+            layoutSubtreeIfNeeded()
+            guard let document else { return }
+            // Clamp: the new page may be shorter than the one the offset came from.
+            let maxOffset = max(0, document.frame.height - scrollView.contentView.bounds.height)
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: min(max(0, newValue), maxOffset)))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
     }
 
     /// Personal usage view: 5-hour hero, this-week windows, 24h pace, hot
@@ -1415,7 +1584,17 @@ final class UsagePanelView: NSView {
 
         if !incomingRequests.isEmpty || !pendingOutgoing.isEmpty {
             addFullWidth(divider(), to: root)
-            addFullWidth(borrowSection(incoming: incomingRequests, outgoing: pendingOutgoing), to: root)
+            let myBorrowingFrom = selfUserId
+                .flatMap { id in teamBoard.first { $0.userId == id } }?
+                .borrowingFrom
+            addFullWidth(
+                borrowSection(
+                    incoming: incomingRequests,
+                    outgoing: pendingOutgoing,
+                    myBorrowingFrom: myBorrowingFrom
+                ),
+                to: root
+            )
         }
 
         // Leave — only for a specific team the user is in (not the "All" view).
@@ -1850,7 +2029,7 @@ final class UsagePanelView: NSView {
                 isSelf: selfUserId != nil && row.userId == selfUserId,
                 myBorrowingFrom: myRow?.borrowingFrom,
                 myBorrowingUntil: myRow?.borrowingUntil,
-                myUsage: myRow.map(borrowUsage(from:)),
+                myDisplayName: myRow?.displayName,
                 hasPendingRequest: pendingLenderIds.contains(row.userId)
             )
             stack.addArrangedSubview(view)
@@ -1868,13 +2047,15 @@ final class UsagePanelView: NSView {
     ///
     /// `myBorrowingFrom`/`myBorrowingUntil` are the current user's own active
     /// borrow (lender display name + unix end time), used only to decide the
-    /// trailing affordance; nil when the user isn't borrowing.
+    /// trailing affordance; nil when the user isn't borrowing. `myDisplayName` is
+    /// the name teammates' `borrowingFrom`/`lendingTo` refer to us by, used to
+    /// spot a would-be account swap.
     private func teamRow(
         _ row: BoardRow,
         isSelf: Bool,
         myBorrowingFrom: String? = nil,
         myBorrowingUntil: Int? = nil,
-        myUsage: BorrowPolicy.Usage? = nil,
+        myDisplayName: String? = nil,
         hasPendingRequest: Bool = false
     ) -> NSView {
         let container = NSStackView()
@@ -1909,16 +2090,42 @@ final class UsagePanelView: NSView {
         nameLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         nameStack.addArrangedSubview(nameLabel)
 
-        // Caption combines the reset phrase with a "· Xm ago" freshness suffix,
-        // so a teammate who closed their laptop at 25% shows how old that number
-        // is instead of looking current. Amber once genuinely stale.
-        let resetText = row.resetAt.map { "resets \(relativeResetText(Date(timeIntervalSince1970: TimeInterval($0))))" }
-        let (captionText, isStale) = TeamActivity.caption(resetText: resetText, postedAt: row.postedAt, now: Date())
-        if let captionText {
-            let caption = label(captionText, size: 10.5, weight: .regular, color: isStale ? Theme.yellow : Theme.inkFaint)
+        // Two caption lines, one per window, each naming its window explicitly —
+        // the mini-bar below is the 5-hour one, and without the "5h"/"7d" prefixes
+        // a bare "resets in 1h 52m" gives no clue which window it belongs to.
+        //
+        //   5h resets in 1h 52m · 3m ago
+        //   7d 38% · resets Thu 03:29
+        //
+        // The 5-hour line carries the freshness suffix, so a teammate who closed
+        // their laptop at 25% shows how old that number is instead of looking
+        // current; both lines go amber once genuinely stale.
+        //
+        // The weekly line is what usually decides whether a teammate has anything
+        // left to lend, so it can't stay invisible. Its reset is nil on rows from
+        // clients that predate the field — then only the percentage shows, rather
+        // than implying the week never rolls over.
+        let resetText = row.resetAt.map { "5h resets \(relativeResetText(Date(timeIntervalSince1970: TimeInterval($0))))" }
+        let (fiveHourCaption, isStale) = TeamActivity.caption(resetText: resetText, postedAt: row.postedAt, now: Date())
+        let captionColor = isStale ? Theme.yellow : Theme.inkFaint
+        if let fiveHourCaption {
+            let caption = label(fiveHourCaption, size: 10.5, weight: .regular, color: captionColor)
             caption.maximumNumberOfLines = 1
             caption.lineBreakMode = .byTruncatingTail
             nameStack.addArrangedSubview(caption)
+        }
+
+        let weeklyParts = [
+            row.sevenDayPct.map { "7d \(formatPercent($0))" },
+            row.sevenDayResetAt.map { "resets \(relativeResetText(Date(timeIntervalSince1970: TimeInterval($0))))" }
+        ].compactMap { $0 }
+        if !weeklyParts.isEmpty {
+            let weekly = label(
+                weeklyParts.joined(separator: " · "), size: 10.5, weight: .regular, color: captionColor
+            )
+            weekly.maximumNumberOfLines = 1
+            weekly.lineBreakMode = .byTruncatingTail
+            nameStack.addArrangedSubview(weekly)
         }
         top.addArrangedSubview(nameStack)
 
@@ -1935,14 +2142,18 @@ final class UsagePanelView: NSView {
         // trailing item never competes with them for width and truncates.
         //
         // Two states render nothing at all rather than a button the relay would
-        // reject: while you hold any active borrow (`server.go` → 409 "you
-        // already have an active borrow") and while this teammate is lending to
-        // someone else (409 "lender is currently lending"). A teammate who is
-        // themselves *borrowing* stays requestable — they lend their own account,
-        // not the one they hold.
+        // reject: while you hold any active borrow (`server.go` → 409 "you already
+        // have an active borrow"), and while this teammate is already borrowing
+        // from *you* (409 "cannot swap accounts") — each of us spending the other's
+        // quota gains neither of us anything.
+        //
+        // A teammate already lending to someone else stays requestable: one account
+        // can back several borrowers at once. And a teammate borrowing from a third
+        // party stays requestable too — they lend their own account, not the one
+        // they hold.
         if !isSelf {
             let iAmBorrowing = myBorrowingFrom != nil
-            let lenderIsBusy = !(row.lendingTo ?? []).isEmpty
+            let wouldSwap = myDisplayName != nil && row.borrowingFrom == myDisplayName
 
             if let myBorrowingFrom, row.displayName == myBorrowingFrom {
                 top.addArrangedSubview(pillTag("Borrowing · \(borrowCountdownText(until: myBorrowingUntil))", style: .borrow))
@@ -1951,9 +2162,9 @@ final class UsagePanelView: NSView {
                 // until they approve or reject, so show a non-interactive status
                 // instead of another "Request 2h".
                 top.addArrangedSubview(pillTag("Requested", style: .neutral))
-            } else if !iAmBorrowing, !lenderIsBusy, let myUsage, BorrowPolicy.canBorrow(
-                mine: myUsage,
+            } else if !iAmBorrowing, !wouldSwap, BorrowPolicy.canBorrow(
                 lender: borrowUsage(from: row),
+                lenderActivity: activity,
                 horizon: borrowRequestHorizon,
                 now: Date()
             ) {
@@ -2098,7 +2309,14 @@ final class UsagePanelView: NSView {
     /// requests) — the borrowed badge + "Switch back to <you>" item in the
     /// ••• menu (from `MultiAccountController.switchToBorrowed`) cover the
     /// lent-out/active side without duplicating that affordance here.
-    private func borrowSection(incoming: [IncomingRequest], outgoing: [OutgoingRequest]) -> NSView {
+    /// `myBorrowingFrom` is the display name of whoever we're currently borrowing
+    /// from, so a request from that same person can be shown as the account swap it
+    /// would be instead of offering an Approve the relay would reject.
+    private func borrowSection(
+        incoming: [IncomingRequest],
+        outgoing: [OutgoingRequest],
+        myBorrowingFrom: String? = nil
+    ) -> NSView {
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -2108,7 +2326,7 @@ final class UsagePanelView: NSView {
         stack.addArrangedSubview(sectionHeaderLabel("BORROW"))
 
         for request in incoming {
-            let row = incomingRequestRow(request)
+            let row = incomingRequestRow(request, wouldSwap: request.requesterName == myBorrowingFrom)
             stack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
@@ -2124,7 +2342,11 @@ final class UsagePanelView: NSView {
     /// Styled like the mockup's "Borrow request" card body: avatar, a
     /// "**Name** wants **Nh** of your Claude." line, then full-width
     /// Approve (filled terra) / Reject (ghost) actions.
-    private func incomingRequestRow(_ request: IncomingRequest) -> NSView {
+    ///
+    /// `wouldSwap` means we are already borrowing from this requester: approving
+    /// would put each of us on the other's account, which the relay refuses. The
+    /// Approve button is replaced with the reason, and Reject is left available.
+    private func incomingRequestRow(_ request: IncomingRequest, wouldSwap: Bool = false) -> NSView {
         let card = NSStackView()
         card.orientation = .vertical
         card.alignment = .leading
@@ -2162,12 +2384,23 @@ final class UsagePanelView: NSView {
         card.addArrangedSubview(ask)
         ask.widthAnchor.constraint(equalTo: card.widthAnchor).isActive = true
 
+        if wouldSwap {
+            let note = label(
+                "You're already borrowing from \(request.requesterName) — lending back would just swap accounts.",
+                size: 10.5, weight: .regular, color: Theme.terraText
+            )
+            note.maximumNumberOfLines = 3
+            copy.addArrangedSubview(note)
+        }
+
         let buttons = NSStackView()
         buttons.orientation = .horizontal
         buttons.distribution = .fillEqually
         buttons.spacing = 10
         buttons.translatesAutoresizingMaskIntoConstraints = false
-        buttons.addArrangedSubview(ActionButton(title: "Approve", style: .filled) { [weak self] in self?.onApproveBorrow(request) })
+        if !wouldSwap {
+            buttons.addArrangedSubview(ActionButton(title: "Approve", style: .filled) { [weak self] in self?.onApproveBorrow(request) })
+        }
         buttons.addArrangedSubview(ActionButton(title: "Reject", style: .ghost) { [weak self] in self?.onRejectBorrow(request) })
         card.addArrangedSubview(buttons)
         buttons.widthAnchor.constraint(equalTo: card.widthAnchor).isActive = true
@@ -2266,13 +2499,12 @@ final class UsagePanelView: NSView {
         if !incoming.isEmpty {
             return badge(text: "\(incoming.count) request\(incoming.count == 1 ? "" : "s")", color: Theme.terraDeep)
         }
-        let myRow = selfUserId.flatMap { id in board.first { $0.userId == id } }
         let now = Date()
         let lendable = board.filter { row in
-            guard row.userId != selfUserId, let myUsage = myRow.map(borrowUsage(from:)) else { return false }
+            guard row.userId != selfUserId else { return false }
             return BorrowPolicy.canBorrow(
-                mine: myUsage,
                 lender: borrowUsage(from: row),
+                lenderActivity: TeamActivity.classify(postedAt: row.postedAt, now: now),
                 horizon: borrowRequestHorizon,
                 now: now
             )

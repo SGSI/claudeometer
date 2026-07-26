@@ -47,15 +47,23 @@ already exists, return the existing `userId` (idempotent re-enroll).
 ### `POST /usage`  (authed)
 Body:
 ```json
-{ "fiveHourPct": 62.0, "sevenDayPct": 20.0, "resetAt": 1893456000, "availableToLend": true }
+{ "fiveHourPct": 62.0, "sevenDayPct": 20.0, "resetAt": 1893456000,
+  "sevenDayResetAt": 1893800000, "availableToLend": true }
 ```
-`resetAt` is unix seconds or null. Upserts the caller's usage, bumps `last_seen`. → `204`.
+`resetAt` (5-hour window rollover) and `sevenDayResetAt` (weekly window rollover)
+are unix seconds or null. Upserts the caller's usage, bumps `last_seen`. → `204`.
+
+`sevenDayResetAt` is absent from clients older than relay 0.5.0; it is then stored
+as NULL and omitted from board rows, so consumers must treat a missing value as
+"unknown", never as "never resets". A post that omits it also *clears* any
+previously stored value, so a stale rollover never lingers on a row.
 
 ### `GET /board`  (authed)
 → `200` array, one row per enrolled user:
 ```json
 [ { "userId": "<uuid>", "displayName": "Sanket", "fiveHourPct": 62.0, "sevenDayPct": 20.0,
-    "resetAt": 1893456000, "availableToLend": true, "lastSeen": 1893450000, "postedAt": 1893450000,
+    "resetAt": 1893456000, "sevenDayResetAt": 1893800000,
+    "availableToLend": true, "lastSeen": 1893450000, "postedAt": 1893450000,
     "borrowingFrom": null, "borrowingUntil": null, "lendingTo": ["Priya"] } ]
 ```
 Users with no usage post yet appear with null usage fields. Each row reports the
@@ -81,7 +89,8 @@ CREATE TABLE users (
 CREATE TABLE usage_posts (
   user_id TEXT PRIMARY KEY REFERENCES users(user_id),
   five_hour_pct REAL NOT NULL, seven_day_pct REAL NOT NULL,
-  reset_at INTEGER, available_to_lend INTEGER NOT NULL, posted_at INTEGER NOT NULL
+  reset_at INTEGER, available_to_lend INTEGER NOT NULL, posted_at INTEGER NOT NULL,
+  seven_day_reset_at INTEGER      -- weekly rollover; appended by migration on pre-0.5.0 DBs
 );
 ```
 DB path from `DB_PATH` env (default `./relay.db`).
@@ -114,9 +123,34 @@ CREATE TABLE mailbox (
 );
 ```
 
+## Borrow eligibility (server-enforced)
+Three rules, all checked on `POST /borrow/request` and (where they can still
+change in between) re-checked on approve:
+
+1. **Shared team.** Requester and lender must share a team — re-checked at
+   decision and at pickup, since membership can change mid-handshake. → `403`.
+2. **One active borrow per borrower.** A device runs on one credential at a time,
+   so a requester holding a live borrow cannot start another. → `409 "you already
+   have an active borrow"`.
+3. **No account swaps.** If the lender is already borrowing from the requester,
+   lending back would have each side spending the other's quota for no net gain.
+   Refused at request time and again at approve time. → `409 "cannot swap
+   accounts: …"`. Rejecting such a request is still allowed; only the credential
+   handoff is blocked.
+
+There is deliberately **no lock on the lender**: one account may back several
+concurrent borrowers. Each approval seals the lender's blob separately to that
+requester's X25519 key, so concurrent borrowers share no state — they just spend
+the same underlying quota, which is the lender's to give. `lendingTo` on
+`GET /board` is therefore a list, not a single name.
+
+Whether a lender is *worth* asking (headroom left, currently online) is a client
+presentation concern, not a relay rule — see `BorrowPolicy` on the Swift side.
+
 ## Endpoints
 ### `POST /borrow/request`  { "lenderId": "<uuid>", "hours": 2 }
 Caller = requester. `1 <= hours <= 4`. Creates a `pending` request. → `200 { "requestId": "<uuid>" }`.
+Subject to the eligibility rules above.
 
 ### `GET /borrow/inbox`
 Returns work addressed to the caller:
@@ -133,7 +167,8 @@ requests with their current status.
 ### `POST /borrow/decision`  { "requestId":"..","approve":true,"ciphertext":"<b64>" }
 Caller must be the request's lender; request must be `pending`. On approve:
 status→`approved`, store `ciphertext` in the mailbox (recipient = requester, TTL
-= now+600s). On reject: status→`rejected`. → `204`.
+= now+600s). On reject: status→`rejected`. → `204`. Approving re-checks the
+shared team and the no-swap rule; rejecting checks neither.
 
 ### `GET /borrow/pickup/{requestId}`
 Request ID is a path segment (so it's covered by the signature). Caller must be

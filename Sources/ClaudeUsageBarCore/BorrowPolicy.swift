@@ -1,24 +1,17 @@
 import Foundation
 
-/// Decides who may borrow from whom, and who has enough headroom to lend.
+/// Decides who may be asked for a borrow, and who has enough headroom to lend.
 ///
 /// While a borrow is active the Claude Code item holds the *lender's* blob, so
 /// every request spends the lender's 5-hour quota and the lender's weekly quota.
-/// The borrower's own windows sit idle. Eligibility therefore compares *usable
-/// capacity* — how much work each account can still do before either of its two
-/// windows binds — rather than comparing the two 5-hour figures alone.
+/// The borrower's own windows sit idle.
 ///
-/// The borrower's weekly percentage matters only through its effect on their own
-/// capacity (i.e. whether they need to borrow at all); it is never spent during
-/// the borrow, so a lender is not disqualified merely for having used more of
-/// their week than you have.
+/// That asymmetry is the whole policy: because a borrow spends nothing of the
+/// borrower's, **the borrower's own usage is irrelevant to whether they may
+/// ask**. Anyone may ask anyone. Only the lender's side can disqualify a borrow,
+/// and only for two reasons — no headroom left to give, or not being online to
+/// give it.
 public enum BorrowPolicy {
-    /// Capacity a lender must add over the borrower's own before a borrow is
-    /// worth its cost: a credential swap, and being locked into the lent account
-    /// for the whole window (only the lender can end it early). Without this,
-    /// a 5-point difference would surface a "Request 2h" button.
-    public static let minimumGain: Double = 10
-
     /// Under this utilization on *both* windows there is comfortable headroom to
     /// lend, which is what `postUsage`'s `availableToLend` flag advertises.
     public static let lendHeadroom: Double = 50
@@ -57,24 +50,37 @@ public enum BorrowPolicy {
         return min(100 - effectiveFive, 100 - effectiveSeven)
     }
 
-    /// You may request from a teammate when borrowing their account buys you
-    /// materially more room than you have yourself, over the `horizon` you intend
-    /// to borrow for. Both sides must have posted usage.
+    /// Whether `lender` may be asked for a borrow of `horizon`.
     ///
-    /// When you have no capacity left at all, any capacity the lender has is an
-    /// improvement, so `minimumGain` is not applied — otherwise a fully depleted
-    /// user could never borrow from a nearly depleted one, which is exactly when
-    /// the scraps are worth having.
+    /// Anyone may ask anyone — a borrow spends the lender's quota, never the
+    /// asker's, so how much of their own week the asker has burned has no bearing
+    /// on whether the ask is worthwhile. A teammate at 90% is still worth asking
+    /// when you are at 30%: it is *their* remaining room you would be spending,
+    /// and only they can judge whether they want to give it.
+    ///
+    /// Two things disqualify a lender:
+    ///
+    /// - **No headroom.** Nothing left over `horizon` means nothing to lend.
+    ///   `capacity` weighs both windows, so a lender who is fresh on the hour but
+    ///   out of weekly is correctly excluded — borrowing them would hit the same
+    ///   weekly wall immediately.
+    /// - **Not online.** A borrow needs their app running to approve the request
+    ///   and seal the credential to us. A teammate who last posted hours ago
+    ///   cannot complete the handshake, so offering the button would only produce
+    ///   a request that hangs forever.
+    ///
+    /// Relational bars — already holding a borrow, an outstanding request to this
+    /// lender, or a mutual swap — are not usage judgements and live at the call
+    /// site, which is what knows about them.
     public static func canBorrow(
-        mine: Usage,
         lender: Usage,
+        lenderActivity: TeamActivity,
         horizon: TimeInterval,
         now: Date
     ) -> Bool {
-        guard let mineCapacity = capacity(mine, horizon: horizon, now: now),
-              let lenderCapacity = capacity(lender, horizon: horizon, now: now) else { return false }
-        if mineCapacity <= 0 { return lenderCapacity > 0 }
-        return lenderCapacity - mineCapacity >= minimumGain
+        guard lenderActivity.isOnline else { return false }
+        guard let lenderCapacity = capacity(lender, horizon: horizon, now: now) else { return false }
+        return lenderCapacity > 0
     }
 
     /// Heuristic for `postUsage`'s `availableToLend`: comfortably under half of

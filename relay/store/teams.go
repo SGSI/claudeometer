@@ -279,6 +279,25 @@ func (s *Store) IsBorrowing(userID string, now int64) (bool, error) {
 	return s.hasActiveBorrow("requester_id", userID, now)
 }
 
+// IsBorrowingFrom reports whether borrower currently holds an active borrow of
+// lender's account. Used to refuse an account swap: if A already runs on B's
+// credential, B must not also come to run on A's — each would be spending the
+// other's quota, which leaves both exactly where they started while locking both
+// into a credential they can't end themselves.
+func (s *Store) IsBorrowingFrom(borrower, lender string, now int64) (bool, error) {
+	var n int
+	err := s.db.QueryRow(
+		`SELECT COUNT(1) FROM borrow_requests
+		 WHERE requester_id = ? AND lender_id = ? AND status = 'picked_up'
+		   AND ? < decided_at + hours * 3600`,
+		borrower, lender, now,
+	).Scan(&n)
+	if err != nil {
+		return false, fmt.Errorf("store: is borrowing from: %w", err)
+	}
+	return n > 0, nil
+}
+
 func (s *Store) hasActiveBorrow(column, userID string, now int64) (bool, error) {
 	var n int
 	err := s.db.QueryRow(
