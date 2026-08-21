@@ -154,7 +154,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
 
         UNUserNotificationCenter.current().delegate = self
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, error in
+        // `@Sendable` is load-bearing: without it this closure inherits AppDelegate's
+        // `@MainActor` isolation, but UNUserNotificationCenter invokes the completion
+        // handler on its own background queue. Under the Swift 6 runtime that is a
+        // hard `swift_task_checkIsolated` trap (EXC_BREAKPOINT) on the very first
+        // launch, not a warning — the app dies before the status item is created.
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { @Sendable _, error in
             // macOS denies notifications to ad-hoc / unsigned apps with
             // UNErrorDomain code 1 ("Notifications are not allowed for this
             // application"). Delivery only works once the app is code-signed with
